@@ -1,3 +1,5 @@
+import { checkJsonDepth } from "../checkDocumentDepth";
+import { SerializationException } from "../../validation/errors";
 import type { ServerProtocol } from "./ServerProtocol";
 import type {
   ConfigurableSerdeContext,
@@ -10,13 +12,14 @@ import type {
   StaticOperationSchema,
 } from "@smithy/types";
 import { HttpResponse } from "@smithy/core/protocols";
-import type { NormalizedSchema } from "@smithy/core/schema";
+import { NormalizedSchema } from "@smithy/core/schema";
 import type { EventStreamSerde } from "@smithy/core/event-streams";
 import type { SchemaFrameworkException } from "../../validation/errors";
 import { isSchemaFrameworkException } from "../../validation/errors";
 import { ServiceException } from "../../validation/errors";
 import { NotAcceptableException, UnsupportedMediaTypeException } from "../../validation/errors";
 import { acceptMatches } from "../../validation/accept";
+import { getContentTypeMediaType, getMediaType } from "../../validation/media-type";
 
 const EVENT_STREAM_CONTENT_TYPE = "application/vnd.amazon.eventstream";
 
@@ -32,6 +35,25 @@ export class SerdeContextConfig implements ConfigurableSerdeContext {
 }
 
 /**
+ * Options for HTTP server protocols.
+ * @public
+ */
+export interface HttpServerProtocolOptions {
+  defaultNamespace: string;
+  /**
+   * Maximum depth of request documents that the server deserializes. The root container counts as one level.
+   * CBOR tags and indefinite strings also count as levels.
+   * Applies to JSON and CBOR bodies, including event documents and unmodeled members.
+   * Raw string and blob payloads do not use this limit.
+   * Must be a positive safe integer.
+   * The default is a server safety policy, not a Smithy protocol constraint.
+   * Higher values can exceed the JavaScript runtime stack limit.
+   * @defaultValue 1000
+   */
+  maxNestingDepth?: number;
+}
+
+/**
  * Abstract base for HTTP-based server protocols.
  * Provides shared infrastructure for request deserialization and response serialization.
  *
@@ -44,12 +66,26 @@ export abstract class HttpServerProtocol
   protected abstract serializer: ShapeSerializer<Uint8Array>;
   protected abstract deserializer: ShapeDeserializer<Uint8Array>;
 
-  protected constructor(
-    protected readonly options: {
-      defaultNamespace: string;
-    }
-  ) {
+  protected readonly maxNestingDepth: number;
+
+  protected constructor(protected readonly options: HttpServerProtocolOptions) {
     super();
+    const maxNestingDepth = options.maxNestingDepth === undefined ? 1000 : options.maxNestingDepth;
+    if (!Number.isSafeInteger(maxNestingDepth) || maxNestingDepth < 1) {
+      throw new RangeError("maxNestingDepth must be a positive safe integer.");
+    }
+    this.maxNestingDepth = maxNestingDepth;
+  }
+
+  /**
+   * Checks JSON request documents before the shared codec parses them.
+   * @internal
+   */
+  protected checkRequestBody(bytes: Uint8Array): void {
+    const contentType = this.getDefaultContentType();
+    if (contentType === "application/json" || contentType.startsWith("application/x-amz-json-")) {
+      checkJsonDepth(bytes, this.maxNestingDepth);
+    }
   }
 
   public abstract getShapeId(): string;
@@ -154,10 +190,14 @@ export abstract class HttpServerProtocol
    */
   protected validateContentType(request: IHttpRequest, allowEventStream = false): void {
     const contentType = this.getHeaderValue(request, "content-type");
+    if (contentType === undefined) {
+      return;
+    }
+
+    const mediaType = getContentTypeMediaType(contentType);
     if (
-      contentType !== undefined &&
-      contentType !== this.getDefaultContentType() &&
-      !(allowEventStream && contentType === EVENT_STREAM_CONTENT_TYPE)
+      mediaType !== getMediaType(this.getDefaultContentType()).toLowerCase() &&
+      !(allowEventStream && mediaType === EVENT_STREAM_CONTENT_TYPE)
     ) {
       throw new UnsupportedMediaTypeException();
     }
@@ -274,7 +314,18 @@ export abstract class HttpServerProtocol
     return new EventStreamSerde({
       marshaller,
       serializer: this.serializer as ShapeSerializer<string | Uint8Array>,
-      deserializer: this.deserializer as ShapeDeserializer<string | Uint8Array>,
+      deserializer: {
+        read: async (schema, data) => {
+          const bytes = typeof data === "string" ? fromUtf8(data) : data;
+          this.checkRequestBody(bytes);
+          const value = await this.deserializer.read(schema, bytes);
+          if (value == null && NormalizedSchema.of(schema).isStructSchema()) {
+            throw new SerializationException();
+          }
+          return value;
+        },
+        setSerdeContext: (context) => this.deserializer.setSerdeContext(context),
+      },
       serdeContext: this.serdeContext,
       defaultContentType: this.getDefaultContentType(),
     });
